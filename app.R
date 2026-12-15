@@ -6,7 +6,8 @@ library(recalc)
 # # Deploy like this, after `Rscript tests.R` prints "All checks passed.":
 # rsconnect::deployApp(
 #   appName = "inspect-sr-means-variances",
-#   account = "errors"
+#   account = "errors",
+#   appFiles = c("app.R", "images")
 # )
 
 addResourcePath("images", "images")
@@ -15,7 +16,7 @@ MAX_PAIRS <- 15
 MAX_ROWS <- 15
 
 # Bump this and add an entry to the "Changelog" tab with every deployment.
-APP_VERSION <- "0.3.0"
+APP_VERSION <- "0.3.1"
 
 # Each Type label states what it assumes about the raw data, so that GRIM and
 # GRIMMER only run when the user picks one of the two whole-number options.
@@ -26,15 +27,6 @@ TYPE_CHOICES <- c(
   "% from yes/no count" = "Percentage"
 )
 ANY_MEAN_NOTE <- "GRIM/GRIMMER not run for \"Any mean\""
-
-# What a reported SD really is, passed to scrutiny's `sd_meaning`. One setting
-# per tab, since a study usually computes all its SDs the same way.
-SD_MEANING_CHOICES <- c(
-  "Sample SD (most common)" = "sd_sample",
-  "Population SD" = "sd_pop",
-  "Sample or population SD (unsure)" = "sd_sample_or_pop",
-  "Standard error, reported as SD" = "se"
-)
 
 
 # Helpers -----------------------------------------------------------------
@@ -116,13 +108,7 @@ grim_uninformative <- function(x_str, n_str, items, percent = FALSE) {
   isTRUE(p == 0)
 }
 
-safe_grimmer <- function(
-  x_str,
-  sd_str,
-  n_str,
-  items,
-  sd_meaning = "sd_sample"
-) {
+safe_grimmer <- function(x_str, sd_str, n_str, items) {
   x <- parse_number(x_str)
   sd <- parse_number(sd_str)
   n <- suppressWarnings(as.integer(parse_number(n_str)))
@@ -134,58 +120,19 @@ safe_grimmer <- function(
   }
   # grimmer() itself returns a bare logical; only grimmer_map()'s `reason`
   # column says which sub-test failed.
+  # `n` goes in as a double: scrutiny multiplies it by the mean, which
+  # overflows integer arithmetic once mean * N passes about 2.1 billion.
   r <- grimmer_map(
-    tibble::tibble(x = x, sd = sd, n = n),
+    tibble::tibble(x = x, sd = sd, n = as.numeric(n)),
     digits_x = dx,
     digits_sd = ds,
     items_averaged = it,
-    data_type = "integer",
-    sd_meaning = sd_meaning
+    data_type = "integer"
   )
   list(ok = as.logical(r$consistency), reason = r$reason)
 }
 
-# DEBIT for a percentage from a yes/no count, i.e., the mean of binary data.
-# Its SD may be reported on the scale of proportions (0.498) or of percentages
-# (49.8). The SD of binary data is fixed by the mean, so the two readings,
-# a hundredfold apart, cannot both fit unless the SD is about 0; the SD passes
-# if either does. Shifting the decimal point in the string keeps the values
-# exact at two more decimal places.
-safe_debit <- function(x_str, sd_str, n_str, sd_meaning = "sd_sample") {
-  sd <- parse_number(sd_str)
-  n <- suppressWarnings(as.integer(parse_number(n_str)))
-  if (anyNA(c(parse_number(x_str), sd, n)) || n < 2) {
-    return(NA)
-  }
-  hundredth <- function(s) as.numeric(paste0(trimws(s), "e-2"))
-  test <- function(sd, digits_sd) {
-    # debit() refuses an SD above 1; no binary SD comes close (at most about
-    # 0.71, at n = 2), so that reading is simply inconsistent.
-    if (sd > 1) {
-      return(FALSE)
-    }
-    debit(
-      x = hundredth(x_str),
-      sd = sd,
-      n = n,
-      digits_x = count_decimal_places(x_str) + 2L,
-      digits_sd = digits_sd,
-      data_type = "integer",
-      sd_meaning = sd_meaning
-    )
-  }
-  ds <- count_decimal_places(sd_str)
-  test(sd, ds) | test(hundredth(sd_str), ds + 2L)
-}
-
-safe_bounds <- function(
-  x_str,
-  sd_str,
-  n_str,
-  min_str,
-  max_str,
-  sd_meaning = "sd_sample"
-) {
+safe_bounds <- function(x_str, sd_str, n_str, min_str, max_str) {
   min_given <- !is.null(min_str) && nzchar(trimws(min_str))
   max_given <- !is.null(max_str) && nzchar(trimws(max_str))
   # A single bound still limits the mean from one side; the missing one is
@@ -221,14 +168,9 @@ safe_bounds <- function(
       # mean lies inside [min, max], no in-range data exist at all, so no SD
       # is valid and both reasons are reported.
       m <- min(max((mn + mx) / 2, lo), hi)
-      # A population SD divides by n instead; "sample or population" takes
-      # the looser sample bound. A standard error is the sample SD divided by
-      # sqrt(n).
-      var_max <- max((mx - m) * (m - mn), 0) *
-        if (sd_meaning == "sd_pop") 1 else n / (n - 1)
-      se_divisor <- if (sd_meaning == "se") sqrt(n) else 1
+      var_max <- max((mx - m) * (m - mn), 0) * n / (n - 1)
       tol <- 0.5 * 10^(-count_decimal_places(sd_str))
-      if (mean_out || sd - tol > sqrt(var_max) / se_divisor + eps) {
+      if (mean_out || sd - tol > sqrt(var_max) + eps) {
         reasons <- c(reasons, "SD exceeds Bhatia–Davis bound")
       }
     }
@@ -241,12 +183,6 @@ friendly_reason <- function(reason) {
     return("Mean fails GRIM")
   }
   if (grepl("GRIMMER inconsistent", reason)) {
-    # Under "sample or population", both may fail differently:
-    # "Sample SD: GRIMMER inconsistent (test 1); population SD: ... (test 3)".
-    if (startsWith(reason, "Sample SD: ")) {
-      parts <- gsub("GRIMMER inconsistent \\((test \\d)\\)", "\\1", reason)
-      return(paste0("SD fails GRIMMER (", sub("^Sample", "sample", parts), ")"))
-    }
     # grimmer() reports which of its 3 sub-tests failed, e.g.
     # "GRIMMER inconsistent (test 3)". Keep that number so the badge matches
     # the Guidance promise that the message says which test failed.
@@ -338,12 +274,14 @@ validate_combined_row <- function(
     }
     if (n_num > .Machine$integer.max) return("N is too large")
   }
+  # Only GRIM and GRIMMER use Items, so "Any mean" does not need it.
   if (
-    is.null(items) ||
-      is.na(items) ||
-      items != round(items) ||
-      items < 1 ||
-      items > .Machine$integer.max
+    isTRUE(type %in% c("Whole-number mean", "Percentage")) &&
+      (is.null(items) ||
+        is.na(items) ||
+        items != round(items) ||
+        items < 1 ||
+        items > .Machine$integer.max)
   ) {
     return("Items must be a positive whole number")
   }
@@ -380,7 +318,7 @@ validate_combined_row <- function(
 # - grim_digits: decimal places GRIM worked with (for the uninformative label)
 evaluate_row <- function(...) {
   # A test that throws could not be run, e.g. because scrutiny refuses inputs
-  # beyond its exact range (N above about a million for GRIMMER) or after a
+  # beyond its exact range (N of about 100 million for GRIMMER) or after a
   # breaking change in scrutiny. Report that as an error instead of quietly
   # showing a verdict based on the remaining tests.
   tryCatch(
@@ -408,12 +346,8 @@ evaluate_row_unsafe <- function(
   items,
   type,
   min_str,
-  max_str,
-  sd_meaning = "sd_sample"
+  max_str
 ) {
-  if (is.null(sd_meaning)) {
-    sd_meaning <- "sd_sample"
-  }
   if (is.null(x_str) || !nzchar(trimws(x_str))) {
     # Min and Max are left out: Percentage auto-fills them.
     started <- any(vapply(
@@ -438,6 +372,16 @@ evaluate_row_unsafe <- function(
     min_str,
     max_str
   )
+  # Only the bounds check the SD of a percentage.
+  if (
+    is.null(err) &&
+      isTRUE(type == "Percentage") &&
+      !is.null(sd_str) &&
+      nzchar(trimws(sd_str)) &&
+      !(isTRUE(nzchar(trimws(min_str))) && isTRUE(nzchar(trimws(max_str))))
+  ) {
+    err <- "For percentages with SD, Min and Max are required (typically 0 and 100)"
+  }
   if (!is.null(err)) {
     return(list(
       ok = NA,
@@ -481,7 +425,7 @@ evaluate_row_unsafe <- function(
     }
 
     if (sd_given && !is_percent) {
-      res <- safe_grimmer(x_str, sd_str, n_str, items, sd_meaning)
+      res <- safe_grimmer(x_str, sd_str, n_str, items)
       if (!is.na(res$ok)) {
         tests_run <- c(tests_run, "GRIMMER")
         if (!res$ok) {
@@ -489,28 +433,10 @@ evaluate_row_unsafe <- function(
         }
       }
     }
-
-    if (sd_given && is_percent) {
-      debit_ok <- safe_debit(x_str, sd_str, n_str, sd_meaning)
-      if (!is.na(debit_ok)) {
-        tests_run <- c(tests_run, "DEBIT")
-        # A percentage that fails GRIM fails DEBIT, too; name only GRIM then.
-        if (!debit_ok && !isFALSE(grim_ok)) {
-          reasons <- c(reasons, "SD fails DEBIT")
-        }
-      }
-    }
   }
 
   if (bounds_active) {
-    bounds_reasons <- safe_bounds(
-      x_str,
-      sd_str,
-      n_str,
-      min_str,
-      max_str,
-      sd_meaning
-    )
+    bounds_reasons <- safe_bounds(x_str, sd_str, n_str, min_str, max_str)
     tests_run <- c(tests_run, "Bounds")
     if (length(bounds_reasons) > 0) {
       reasons <- c(reasons, bounds_reasons)
@@ -541,16 +467,21 @@ evaluate_row_unsafe <- function(
       if (sd_bound_skipped) "SD bound needs N"
     )
   } else if (!n_given) {
+    # Without an SD, only GRIM is waiting for N. GRIMMER never tests a
+    # percentage.
+    grimmer_waits <- sd_given && !is_percent
+    waiting <- if (grimmer_waits) "GRIM/GRIMMER" else "GRIM"
     notes <- c(
       notes,
       if (length(tests_run) == 0) {
-        "Awaiting N for GRIM/GRIMMER"
+        paste0("Awaiting N for ", waiting)
       } else {
         paste0(
           scope,
-          "; GRIM/GRIMMER",
+          "; ",
+          waiting,
           if (sd_bound_skipped) " and SD bound",
-          " need N"
+          if (grimmer_waits || sd_bound_skipped) " need N" else " needs N"
         )
       }
     )
@@ -618,7 +549,10 @@ evaluate_pair_t_test <- function(
   n2s,
   p_str,
   p_operator = "equals",
-  sd_meaning = "sd_sample"
+  type1 = NULL,
+  type2 = NULL,
+  items1 = 1,
+  items2 = 1
 ) {
   if (is.null(p_operator) || !nzchar(p_operator)) {
     p_operator <- "equals"
@@ -649,11 +583,6 @@ evaluate_pair_t_test <- function(
   if (!all(filled)) {
     return(list(status = "incomplete"))
   }
-  # recalc takes sample SDs. Converting another kind of SD would also scale
-  # its rounding interval, which recalc derives from the decimal places alone.
-  if (!is.null(sd_meaning) && sd_meaning != "sd_sample") {
-    return(list(status = "skipped", msg = T_TEST_SKIPPED_MSG))
-  }
 
   m1 <- parse_number(m1s)
   m2 <- parse_number(m2s)
@@ -680,8 +609,49 @@ evaluate_pair_t_test <- function(
   if (sd1 < 0 || sd2 < 0) {
     return(list(status = "error", msg = "SD cannot be negative"))
   }
-  n1 <- as.integer(n1)
-  n2 <- as.integer(n2)
+  # The rows' own checks, e.g. a percentage above 100, which would otherwise
+  # be tested as given. Min and Max do not enter the t-test.
+  for (g in 1:2) {
+    err <- validate_combined_row(
+      list(m1s, m2s)[[g]],
+      list(sd1s, sd2s)[[g]],
+      list(n1s, n2s)[[g]],
+      list(items1, items2)[[g]],
+      list(type1, type2)[[g]]
+    )
+    if (!is.null(err)) {
+      return(list(status = "error", msg = paste0("Group ", g, ": ", err)))
+    }
+  }
+  # N stays a double: recalc computes n1 + n2 - 2, which overflows integer
+  # arithmetic for a combined N above about 2.1 billion and silently drops
+  # Student's test.
+
+  # A percentage's SD may be entered as a proportion (0.51) next to a mean in
+  # per cent (45.5). The t-test needs both on one scale, so percentage groups
+  # are then re-expressed as proportions, with two more decimal places.
+  # ponytail: an SD of at most 1 counts as a proportion. In percentage points
+  # that needs a percentage below 0.01 or above 99.99.
+  # An SD of 0 is the same on both scales, so it does not decide the scale:
+  # read as a proportion, "0.0" next to "50.3" would coarsen 0.503 to 0.5.
+  is_pct <- c(isTRUE(type1 == "Percentage"), isTRUE(type2 == "Percentage"))
+  if (any(is_pct & c(sd1, sd2) > 0 & c(sd1, sd2) <= 1)) {
+    if (!all(is_pct)) {
+      return(list(status = "error", msg = T_TEST_PCT_MSG))
+    }
+    m1s <- hundredth_string(m1s)
+    m2s <- hundredth_string(m2s)
+    if (sd1 > 1) {
+      sd1s <- hundredth_string(sd1s)
+    }
+    if (sd2 > 1) {
+      sd2s <- hundredth_string(sd2s)
+    }
+    m1 <- parse_number(m1s)
+    m2 <- parse_number(m2s)
+    sd1 <- parse_number(sd1s)
+    sd2 <- parse_number(sd2s)
+  }
 
   # Reported p was already validated to lie in [0, 1] above.
   p_given <- !is.null(p_str) && nzchar(trimws(p_str))
@@ -698,7 +668,13 @@ evaluate_pair_t_test <- function(
   sd_digits <- min(count_decimal_places(sd1s), count_decimal_places(sd2s))
   mixed_digits <- count_decimal_places(m1s) != count_decimal_places(m2s) ||
     count_decimal_places(sd1s) != count_decimal_places(sd2s)
-  p_digits <- if (p_given) max(1L, count_decimal_places(p_str)) else 3L
+  # `p_dp` is the reported p's own precision, which sets its rounding interval:
+  # "1" covers [0.5, 1]. recalc gets at least 1 decimal place. The range is
+  # shown with at least 3, so that a coarse p such as ".5" does not turn it
+  # into [<0.1, <0.1].
+  p_dp <- if (p_given) count_decimal_places(p_str) else 3L
+  recalc_p_digits <- max(1L, p_dp)
+  p_digits <- max(3L, p_dp)
 
   # A finer value exactly halfway between two coarser ones (4.15 at 1 decimal)
   # has a rounding interval straddling both, so every such combination is
@@ -727,7 +703,7 @@ evaluate_pair_t_test <- function(
         sd_digits = sd_digits,
         rounding = "either",
         p = p_num,
-        p_digits = p_digits,
+        p_digits = recalc_p_digits,
         p_operator = p_operator,
         alternative = "two.sided",
         direction = "both"
@@ -743,18 +719,73 @@ evaluate_pair_t_test <- function(
   # Student's and Welch's tests each give their own range of possible p, and
   # the two need not overlap. A reported p in the gap between them is not
   # reproduced, so the ranges are kept apart instead of shown as one span.
-  ranges <- merge_ranges(
-    do.call(
-      rbind,
-      lapply(reps, function(r) r$method_intervals[c("p_min", "p_max")])
-    ),
-    p_digits
+  # recalc (0.6) evaluates only the ends and the middle of each rounding
+  # interval. Welch's p is not monotone in the SDs, so its smallest value can
+  # lie in between; it is searched for here and replaces recalc's if smaller.
+  # ponytail: drop welch_min_p() once recalc searches the SD intervals itself.
+  half_m <- 0.5 * 10^-m_digits
+  half_sd <- 0.5 * 10^-sd_digits
+  intervals <- do.call(
+    rbind,
+    lapply(seq_along(reps), function(i) {
+      iv <- as.data.frame(reps[[i]]$method_intervals[c(
+        "method",
+        "p_min",
+        "p_max"
+      )])
+      welch <- startsWith(iv$method, "welch_t")
+      # `grid` holds the SDs after nonzero(); subtracting from those would
+      # still give a lower end of 0 where it matters.
+      w <- welch_min_p(
+        abs(grid$m1[i] - grid$m2[i]) + 2 * half_m,
+        pmax(grid$sd1[i] - half_sd, 0),
+        grid$sd1[i] + half_sd,
+        n1,
+        pmax(grid$sd2[i] - half_sd, 0),
+        grid$sd2[i] + half_sd,
+        n2
+      )
+      iv$p_min[welch] <- pmin(iv$p_min[welch], w)
+      iv[c("p_min", "p_max")]
+    })
   )
-  reps <- lapply(reps, function(r) r$reproduced)
-  min_p <- min(vapply(reps, function(r) r$min_p, numeric(1)))
-  max_p <- max(vapply(reps, function(r) r$max_p, numeric(1)))
-  if (anyNA(c(min_p, max_p)) || is.null(ranges)) {
+  if (is.null(intervals) || nrow(intervals) == 0 || anyNA(intervals)) {
     return(list(status = "error", msg = "Could not recalculate"))
+  }
+  min_p <- min(intervals$p_min)
+  max_p <- max(intervals$p_max)
+  # An inequality is decided by the unrounded end of the range, so show it
+  # with enough decimals to tell it from the threshold: "p < .05" with a
+  # lowest p of .0498 must not be shown as [0.05, ...].
+  if (p_given && p_operator != "equals") {
+    end <- if (startsWith(p_operator, "less")) min_p else max_p
+    p_digits <- max(3L, p_dp + 1L)
+    while (p_digits < 6L && round(end, p_digits) == p_num && end != p_num) {
+      p_digits <- p_digits + 1L
+    }
+  }
+  ranges <- merge_ranges(intervals, p_digits)
+
+  # The verdict is worked out here, not taken from recalc (0.6), which rounds
+  # the ends of the range before comparing them with an inequality's threshold
+  # and so lets "p < .05" pass when the smallest possible p is .054.
+  # A p reported with "=" is rounded, so it is reproduced if its rounding
+  # interval reaches one of the ranges. A threshold is exact.
+  inbounds <- NA
+  if (p_given) {
+    half_p <- 0.5 * 10^-p_dp
+    eps <- 1e-9
+    inbounds <- switch(
+      p_operator,
+      less_than = min_p < p_num,
+      less_than_or_equal_to = min_p <= p_num + eps,
+      greater_than = max_p > p_num,
+      greater_than_or_equal_to = max_p >= p_num - eps,
+      any(
+        intervals$p_min <= p_num + half_p + eps &
+          intervals$p_max >= p_num - half_p - eps
+      )
+    )
   }
 
   list(
@@ -764,11 +795,7 @@ evaluate_pair_t_test <- function(
     min_p = min_p,
     max_p = max_p,
     ranges = ranges,
-    inbounds = if (p_given) {
-      any(vapply(reps, function(r) isTRUE(r$p_inbounds), logical(1)))
-    } else {
-      NA
-    },
+    inbounds = inbounds,
     p_digits = p_digits,
     p_operator = p_operator,
     mixed_digits = mixed_digits
@@ -776,7 +803,54 @@ evaluate_pair_t_test <- function(
 }
 
 MIXED_DIGITS_NOTE <- "Groups differ in decimal places; coarser precision used"
-T_TEST_SKIPPED_MSG <- "t-test needs sample SDs (see \"SD reported as\")"
+T_TEST_INCOMPLETE_MSG <- "Awaiting both groups' M, SD, N"
+T_TEST_PCT_MSG <- paste(
+  "For the t-test, set Type to a percentage in both groups,",
+  "or enter the SD in percentage points"
+)
+
+# "45.5" -> "0.455": a typed number divided by 100, keeping its precision.
+hundredth_string <- function(s) {
+  s <- trimws(s)
+  formatC(
+    parse_number(s) / 100,
+    format = "f",
+    digits = count_decimal_places(s) + 2L
+  )
+}
+
+# Smallest two-sided Welch p for a mean difference `d` when the SDs may lie
+# anywhere in [lo1, hi1] and [lo2, hi2]: a grid search, then refined from the
+# best grid point.
+welch_min_p <- function(d, lo1, hi1, n1, lo2, hi2, n2) {
+  welch_p <- function(s1, s2) {
+    v1 <- s1^2 / n1
+    v2 <- s2^2 / n2
+    df <- (v1 + v2)^2 / (v1^2 / (n1 - 1) + v2^2 / (n2 - 1))
+    p <- 2 * stats::pt(-d / sqrt(v1 + v2), df)
+    # Both SDs 0: t is infinite, so p tends to 0.
+    p[v1 + v2 <= 0] <- 0
+    p
+  }
+  g <- expand.grid(
+    s1 = seq(lo1, hi1, length.out = 41),
+    s2 = seq(lo2, hi2, length.out = 41)
+  )
+  p <- welch_p(g$s1, g$s2)
+  best <- which.min(p)
+  refined <- tryCatch(
+    stats::optim(
+      c(g$s1[best], g$s2[best]),
+      function(s) welch_p(s[1], s[2]),
+      method = "L-BFGS-B",
+      lower = c(lo1, lo2),
+      upper = c(hi1, hi2),
+      control = list(parscale = pmax(c(hi1 - lo1, hi2 - lo2), 1e-12))
+    )$value,
+    error = function(e) NA_real_
+  )
+  min(p[best], refined, na.rm = TRUE)
+}
 
 # Merges ranges (data frame with p_min, p_max) that overlap or touch once
 # rounded to `digits`, so that only gaps visible in the display remain.
@@ -943,15 +1017,11 @@ t_test_result_ui <- function(tt) {
   if (is.null(tt) || identical(tt$status, "blank")) {
     return(span())
   }
-  if (tt$status %in% c("incomplete", "skipped")) {
+  if (identical(tt$status, "incomplete")) {
     return(span(
       class = "text-muted",
       style = "font-size:.75rem;",
-      if (identical(tt$status, "skipped")) {
-        tt$msg
-      } else {
-        "Awaiting both groups' M, SD, N"
-      }
+      T_TEST_INCOMPLETE_MSG
     ))
   }
   if (identical(tt$status, "error")) {
@@ -1005,9 +1075,10 @@ t_test_result_ui <- function(tt) {
   )
 }
 
-summary_bar <- function(results_vec) {
+# `n_err` is the number of rows showing an error instead of a verdict.
+summary_bar <- function(results_vec, n_err = 0L) {
   tested <- !is.na(results_vec)
-  if (sum(tested) == 0) {
+  if (sum(tested) == 0 && n_err == 0) {
     return(NULL)
   }
   n_pass <- sum(results_vec[tested])
@@ -1025,8 +1096,27 @@ summary_bar <- function(results_vec) {
       paste(n_tot, if (n_tot == 1) "case" else "cases", "tested")
     ),
     span(class = "text-success fw-semibold", paste(n_pass, "consistent")),
-    span(class = "text-danger fw-semibold", paste(n_fail, "inconsistent"))
+    span(class = "text-danger fw-semibold", paste(n_fail, "inconsistent")),
+    not_checked_span(n_err)
   )
+}
+
+# Summary bar for a list of evaluate_row() results.
+summarise_rows <- function(results) {
+  summary_bar(
+    vapply(results, function(r) r$ok, logical(1)),
+    sum(vapply(results, function(r) !is.null(r$err), logical(1)))
+  )
+}
+
+not_checked_span <- function(n_err) {
+  if (n_err > 0) {
+    span(
+      style = "color:#e67e22;",
+      class = "fw-semibold",
+      paste(n_err, "not checked (see warning)")
+    )
+  }
 }
 
 # Summary line for the t-test recalculations across pairs.
@@ -1037,7 +1127,12 @@ t_test_summary_bar <- function(tts) {
     },
     tts
   )
-  if (length(decided) == 0) {
+  n_err <- sum(vapply(
+    tts,
+    function(tt) identical(tt$status, "error"),
+    logical(1)
+  ))
+  if (length(decided) == 0 && n_err == 0) {
     return(NULL)
   }
   inbounds <- vapply(decided, function(tt) isTRUE(tt$inbounds), logical(1))
@@ -1060,7 +1155,8 @@ t_test_summary_bar <- function(tts) {
       )
     ),
     span(class = "text-success fw-semibold", paste(n_ok, "consistent")),
-    span(class = "text-danger fw-semibold", paste(n_bad, "inconsistent"))
+    span(class = "text-danger fw-semibold", paste(n_bad, "inconsistent")),
+    not_checked_span(n_err)
   )
 }
 
@@ -1085,7 +1181,7 @@ remove_button <- function(id) {
     ),
     class = "btn btn-sm p-1 rm-btn",
     style = "line-height:1;",
-    title = "Remove this variable pair"
+    title = "Remove"
   )
 }
 
@@ -1101,30 +1197,8 @@ type_assumption <- tagList(
   tags$em("Sample size"),
   " you enter (e.g., 10 of 22 people = 45.5%) – not a weighted percentage and not an average of percentages. If unsure, choose ",
   tags$em("Any mean"),
-  ": then GRIM, GRIMMER and DEBIT are skipped and only the bounds are checked."
+  ": then GRIM and GRIMMER are skipped and only the bounds are checked."
 )
-
-sd_meaning_assumption <- tagList(
-  "4. Set ",
-  tags$em("SD reported as"),
-  " for all rows in this tab. Most papers report sample SDs. Some report a population SD (e.g., from Excel's STDEV.P) or a standard error labelled as an SD. If unsure, choose ",
-  tags$em("Sample or population SD"),
-  ", which accepts either."
-)
-
-sd_meaning_input <- function(id) {
-  div(
-    style = "max-width:360px;",
-    selectInput(
-      id,
-      "SD reported as",
-      choices = SD_MEANING_CHOICES,
-      selected = "sd_sample",
-      width = "100%",
-      selectize = FALSE
-    )
-  )
-}
 
 items_input <- function(id) {
   numericInput(id, NULL, value = 1, min = 1, step = 1, width = "100%")
@@ -1653,12 +1727,8 @@ ui <- page_navbar(
             " should be set to the scale's logical min and max, not the observed min and max in the data.",
             br(),
             br(),
-            type_assumption,
-            br(),
-            br(),
-            sd_meaning_assumption
+            type_assumption
           ),
-          sd_meaning_input("gb_sd_meaning"),
           div(
             class = "single-grid-wrap",
             div(
@@ -1724,12 +1794,8 @@ ui <- page_navbar(
             " should be set to the scale's logical min and max, not the observed min and max in the data.",
             br(),
             br(),
-            type_assumption,
-            br(),
-            br(),
-            sd_meaning_assumption
+            type_assumption
           ),
-          sd_meaning_input("cb_sd_meaning"),
           div(
             class = "combined-grid-wrap",
             div(
@@ -1843,15 +1909,12 @@ ui <- page_navbar(
             br(),
             tags$ul(
               tags$li(
-                "\"Mean fails GRIM\": mean and sample size are inconsistent."
+                "\"Mean fails GRIM\" (or \"Percentage fails GRIM\"): mean and",
+                "sample size are inconsistent."
               ),
               tags$li(
                 "\"SD fails GRIMMER\": mean, SD, and sample size are inconsistent.",
                 "GRIMMER adds 3 separate tests; the message will say which one failed."
-              ),
-              tags$li(
-                "\"SD fails DEBIT\": for a percentage from a yes/no count, the",
-                "SD is not one that yes/no data with this percentage and N can have."
               ),
               tags$li(
                 "\"Mean out of bounds\": the reported mean is below ",
@@ -1870,7 +1933,12 @@ ui <- page_navbar(
                 " round to the reported values."
               )
             ),
-            "If multiple checks fail, all failing reasons are listed.",
+            "If multiple checks fail, all failing reasons are listed, except",
+            "that a mean or percentage failing GRIM is not also reported as",
+            "failing GRIMMER: its SD cannot be tested then.",
+            "An orange warning instead of a result means that the row could",
+            "not be checked, because of a problem with the input or because",
+            "the numbers are too large for an exact test.",
             br(),
             br(),
             "GRIMMER is GRIM plus 3 additional tests:",
@@ -1895,32 +1963,9 @@ ui <- page_navbar(
             " must lie inside [Logical Min, Logical Max]; (b) the SD must",
             " not exceed the Bhatia–Davis upper bound. If only one of the two",
             " is entered, the mean is checked against that bound alone and a",
-            " note says so; check (b) needs both.",
-            br(),
-            br(),
-            tags$strong("Percentages with an SD:"),
-            "When \"Type\" is set to \"% from yes/no count\" and an SD is",
-            "provided, the DEBIT test checks the SD instead of GRIMMER. Data",
-            "of yes/no answers have exactly one possible SD for each",
-            "percentage and N, so DEBIT is precise. The SD may be entered on",
-            "the scale of proportions (e.g., 0.51) or of percentages (e.g.,",
-            "51.0); the app tries both, since at most one of them can fit.",
-            br(),
-            br(),
-            tags$strong("SD reported as:"),
-            "GRIMMER, DEBIT and the Bhatia–Davis bound assume sample SDs by",
-            "default, which divide by N – 1 (as in SPSS, R, Stata, or",
-            "Excel's STDEV.S). If a study reports population SDs, which divide",
-            "by N (as in Excel's STDEV.P or NumPy), tested as sample SDs they",
-            "may look inconsistent, especially at small N. Choose",
-            tags$em("Sample or population SD"),
-            "if unsure: it accepts an SD that fits either. Some papers report",
-            "a standard error as if it were an SD; choose",
-            tags$em("Standard error, reported as SD"),
-            "to test that premise. This test is weak: from about N = 20 on,",
-            "nearly every mean that passes GRIM is consistent under it. The",
-            "t-test recalculation needs sample SDs, so it is skipped for any",
-            "other choice.",
+            " note says so; check (b) needs both. When \"Type\" is set to \"% from yes/no count\"",
+            "and an SD is provided, \"Logical Min\" and \"Logical Max\" are required",
+            " (typically 0 and 100), and GRIMMER is not run.",
             br(),
             br(),
             tags$strong("Type:"),
@@ -1950,9 +1995,9 @@ ui <- page_navbar(
           ),
           p(
             tags$strong("t-test recalculation between paired Group rows:"),
-            "Each pair of rows that shares a ",
-            tags$em("Label"),
-            " is treated as the two arms of an independent-samples comparison",
+            "The two rows of each variable (its two groups, which share one",
+            tags$em("Label", .noWS = "after"),
+            ") are treated as the two arms of an independent-samples comparison",
             " (e.g., intervention vs. control). When both rows have a Mean, SD",
             " and N, the app recalculates the range of two-sided t-test",
             " p-values that are compatible with those summary statistics, using",
@@ -1977,8 +2022,9 @@ ui <- page_navbar(
             "If you enter a ",
             tags$em("Reported p"),
             " on the first row of the pair, the app checks whether that",
-            " reported value falls inside the recalculated range (after rounding",
-            " both to the reported p's precision):"
+            " reported value is compatible with the recalculated range. A p",
+            " reported with \"=\" is taken as rounded, so it is compatible if",
+            " some possible p rounds to it; for an inequality, see below:"
           ),
           tags$ul(
             tags$li(
@@ -2008,16 +2054,20 @@ ui <- page_navbar(
             " and ",
             tags$em(">="),
             " check the reported inequality against that range (useful when a",
-            " paper reports, e.g., \"p < .001\").",
+            " paper reports, e.g., \"p < .001\"). The threshold of an",
+            " inequality is taken as exact: \"p < .05\" is only consistent",
+            " if some possible p is below 0.05.",
             br(),
             br(),
             "If no reported p is entered, the app simply shows the recalculated",
             " range. The t-test recalculation uses only the Mean, SD and N; it",
             " ignores ",
-            tags$em("Type"),
-            ", ",
             tags$em("Items"),
-            " and the bounds, which apply to GRIM / GRIMMER / Bounds only.",
+            " and the bounds, which apply to GRIM / GRIMMER / Bounds only. ",
+            tags$em("Type"),
+            " matters in one case: for two percentages whose SDs are entered",
+            " as proportions (above 0 and at most 1), the means are read as proportions",
+            " too, so that both are on the same scale.",
             " Decimal precision for the means and SDs is detected automatically",
             " from the values you enter, so enter them exactly as reported,",
             " including trailing zeros. If the two groups' means (or SDs) are",
@@ -2061,7 +2111,7 @@ ui <- page_navbar(
       card(
         card_header("Changelog"),
         card_body(
-          h5("0.3.0 (2026-11-05)"),
+          h5("0.3.1 (2026-12-15)"),
           tags$ul(
             class = "text-muted",
             tags$li(
@@ -2072,17 +2122,56 @@ ui <- page_navbar(
               "one for the given mean and N."
             ),
             tags$li(
-              "Inputs too large for an exact test, such as N above about a",
+              "Inputs too large for an exact test, such as N of about 100",
               "million for GRIMMER, are reported as \"Test could not run\"."
             ),
             tags$li(
-              "Percentages with an SD are tested with DEBIT. The SD may be on",
-              "the scale of proportions or of percentages, and Logical Min and",
-              "Max are no longer required for it."
+              "t-test: two percentages with SDs entered as proportions (e.g.,",
+              "45.5 with SD 0.51) were compared on mismatched scales, so a",
+              "correct p was shown as \"Inconsistent\". The means are now",
+              "read as proportions in that case."
             ),
             tags$li(
-              "New \"SD reported as\" setting on both input tabs, for",
-              "population SDs and standard errors reported as SDs."
+              "t-test: with very small groups and SDs of only a few units of",
+              "their last decimal place, the lowest possible p of Welch's",
+              "test was overestimated, so a correct p just below it could be",
+              "shown as \"Inconsistent\"."
+            ),
+            tags$li(
+              "t-test: an inequality such as \"p < .05\" was accepted when",
+              "the lowest possible p only rounded to .05 (e.g., 0.054). The",
+              "threshold is now taken as exact. Its range is shown with",
+              "enough decimals to tell it from the threshold."
+            ),
+            tags$li(
+              "t-test: a p reported without decimals, such as \"p = 1\",",
+              "was checked as if it had one decimal, so a p of 0.88 was shown",
+              "as \"Inconsistent\" with it."
+            ),
+            tags$li(
+              "A mean times N above about 2 billion no longer stops GRIMMER",
+              "from running, and a combined N above that no longer drops",
+              "Student's t-test."
+            ),
+            tags$li(
+              "The summary lines now count rows that could not be checked.",
+              "In the CSV, such problems are in a new \"error\" column and",
+              "no longer under \"inconsistency\"."
+            ),
+            tags$li(
+              "Notes about skipped tests no longer name GRIMMER for",
+              "percentages, and adding a row beyond the maximum shows a",
+              "message."
+            ),
+            tags$li(
+              "Without an SD, the note about a missing N names only GRIM.",
+              "\"Any mean\" rows no longer need Items, which they do not use."
+            ),
+            tags$li(
+              "t-test: a group whose row shows an error, such as a",
+              "percentage above 100, is no longer tested. A p reported with",
+              "0 to 2 decimals no longer shortens the range shown, which",
+              "could read \"[<0.1, <0.1]\"."
             )
           ),
           h5(class = "mt-4", "0.2.0 (2026-10-02)"),
@@ -2173,13 +2262,6 @@ ui <- page_navbar(
             a(
               "Allard (2018)",
               href = "https://aurelienallard.netlify.app/post/anaytic-grimmer-possibility-standard-deviations/",
-              style = "color:#ca225e;",
-              .noWS = "after"
-            ),
-            ". For DEBIT, see ",
-            a(
-              "Heathers and Brown (2019)",
-              href = "https://osf.io/5vb3u/",
               style = "color:#ca225e;",
               .noWS = "after"
             ),
@@ -2278,7 +2360,14 @@ server <- function(input, output, session) {
   observeEvent(input$gb_add, {
     s <- gb_slots()
     ns <- next_free_slot(s, MAX_ROWS)
-    if (!is.null(ns)) gb_slots(sort(c(s, ns)))
+    if (is.null(ns)) {
+      showNotification(
+        paste("At most", MAX_ROWS, "rows. Download the CSV and start again."),
+        type = "warning"
+      )
+    } else {
+      gb_slots(sort(c(s, ns)))
+    }
   })
 
   for (i in seq_len(MAX_ROWS)) {
@@ -2326,8 +2415,7 @@ server <- function(input, output, session) {
           items,
           type,
           min_str,
-          max_str,
-          input$gb_sd_meaning
+          max_str
         )
         if (!is.null(res$err)) {
           return(error_ui(res$err))
@@ -2345,7 +2433,7 @@ server <- function(input, output, session) {
 
   output$gb_summary <- renderUI({
     s <- gb_slots()
-    results <- vapply(
+    results <- lapply(
       s,
       function(i) {
         evaluate_row(
@@ -2355,13 +2443,11 @@ server <- function(input, output, session) {
           input[[paste0("gb_items_", i)]],
           input[[paste0("gb_type_", i)]],
           input[[paste0("gb_min_", i)]],
-          input[[paste0("gb_max_", i)]],
-          input$gb_sd_meaning
-        )$ok
-      },
-      logical(1)
+          input[[paste0("gb_max_", i)]]
+        )
+      }
     )
-    summary_bar(results)
+    summarise_rows(results)
   })
 
   output$gb_download <- downloadHandler(
@@ -2396,17 +2482,14 @@ server <- function(input, output, session) {
         max_given <- !is.null(max_str) && nzchar(trimws(max_str))
         # fmt: skip
         res <- evaluate_row(
-          x_str, sd_str, n_str, items, type, min_str, max_str,
-          input$gb_sd_meaning
+          x_str, sd_str, n_str, items, type, min_str, max_str
         )
         test_label <- if (length(res$tests_run) == 0) {
           ""
         } else {
           paste(res$tests_run, collapse = "+")
         }
-        inconsistency <- if (!is.null(res$err)) {
-          res$err
-        } else if (!is.na(res$ok) && !res$ok) {
+        inconsistency <- if (is.null(res$err) && isFALSE(res$ok)) {
           paste(res$reasons, collapse = "; ")
         } else {
           ""
@@ -2427,7 +2510,6 @@ server <- function(input, output, session) {
           type = if (is.null(type)) "Any mean" else type,
           mean = trimws(x_str),
           sd = if (sd_given) trimws(sd_str) else "",
-          sd_meaning = input$gb_sd_meaning %||% "sd_sample",
           n = if (!is.null(n_str)) trimws(n_str) else "",
           items = if (!is.null(items) && !is.na(items)) items else NA_real_,
           min = if (min_given) trimws(min_str) else "",
@@ -2435,6 +2517,7 @@ server <- function(input, output, session) {
           test = test_label,
           consistent = res$ok,
           inconsistency = inconsistency,
+          error = res$err %||% "",
           notes = notes,
           stringsAsFactors = FALSE
         )
@@ -2446,7 +2529,6 @@ server <- function(input, output, session) {
           type = character(),
           mean = character(),
           sd = character(),
-          sd_meaning = character(),
           n = character(),
           items = numeric(),
           min = character(),
@@ -2454,6 +2536,7 @@ server <- function(input, output, session) {
           test = character(),
           consistent = logical(),
           inconsistency = character(),
+          error = character(),
           notes = character(),
           stringsAsFactors = FALSE
         )
@@ -2500,7 +2583,18 @@ server <- function(input, output, session) {
   observeEvent(input$combined_add, {
     s <- pairs()
     ns <- next_free_slot(s, MAX_PAIRS)
-    if (!is.null(ns)) pairs(sort(c(s, ns)))
+    if (is.null(ns)) {
+      showNotification(
+        paste(
+          "At most",
+          MAX_PAIRS,
+          "variables. Download the CSV and start again."
+        ),
+        type = "warning"
+      )
+    } else {
+      pairs(sort(c(s, ns)))
+    }
   })
 
   # Read the GRIM/GRIMMER/Bounds inputs for one row id stem (e.g. "1a").
@@ -2512,8 +2606,7 @@ server <- function(input, output, session) {
       items = input[[paste0("cb_items_", rid)]],
       type = input[[paste0("cb_type_", rid)]],
       min = input[[paste0("cb_min_", rid)]],
-      max = input[[paste0("cb_max_", rid)]],
-      sd_meaning = input$cb_sd_meaning
+      max = input[[paste0("cb_max_", rid)]]
     )
   }
 
@@ -2526,8 +2619,7 @@ server <- function(input, output, session) {
       r$items,
       r$type,
       r$min,
-      r$max,
-      r$sd_meaning
+      r$max
     )
   }
 
@@ -2543,7 +2635,10 @@ server <- function(input, output, session) {
       input[[paste0("cb_n_", rid_b)]],
       input[[paste0("cb_p_", p)]],
       input[[paste0("cb_pop_", p)]],
-      input$cb_sd_meaning
+      input[[paste0("cb_type_", rid_a)]],
+      input[[paste0("cb_type_", rid_b)]],
+      input[[paste0("cb_items_", rid_a)]],
+      input[[paste0("cb_items_", rid_b)]]
     )
   }
 
@@ -2575,8 +2670,7 @@ server <- function(input, output, session) {
               r$items,
               r$type,
               r$min,
-              r$max,
-              r$sd_meaning
+              r$max
             )
             if (!is.null(res$err)) {
               return(error_ui(res$err))
@@ -2637,16 +2731,20 @@ server <- function(input, output, session) {
   output$combined_summary <- renderUI({
     s <- pairs()
     rids <- unlist(lapply(s, function(p) paste0(p, c("a", "b"))))
-    results <- vapply(
-      rids,
-      function(rid) row_result_from_inputs(rid)$ok,
-      logical(1)
-    )
-    summary_bar(results)
+    summarise_rows(lapply(rids, row_result_from_inputs))
   })
 
+  # Whether group `side` ("a" or "b") of pair `p` has a mean. Only pairs with
+  # one are summarised and written to the CSV, so that both count the same
+  # pairs: a pair with nothing but an invalid reported p is left out of both.
+  has_mean <- function(p, side) {
+    xv <- input[[paste0("cb_x_", p, side)]]
+    !is.null(xv) && nzchar(trimws(xv))
+  }
+  pair_has_mean <- function(p) has_mean(p, "a") || has_mean(p, "b")
+
   output$t_test_summary <- renderUI({
-    s <- pairs()
+    s <- Filter(pair_has_mean, pairs())
     tts <- lapply(s, function(p) t_test_results[[p]]())
     t_test_summary_bar(tts)
   })
@@ -2671,18 +2769,14 @@ server <- function(input, output, session) {
         # A pair contributes rows only if at least one side has a mean. When the
         # Variable / Group cells are left blank, fall back to incremental values:
         # Variable is numbered per emitted pair, Group 1/2 within the pair.
-        has_data <- function(side) {
-          xv <- input[[paste0("cb_x_", p, side)]]
-          !is.null(xv) && nzchar(trimws(xv))
-        }
-        if (!has_data("a") && !has_data("b")) {
+        if (!pair_has_mean(p)) {
           return(NULL)
         }
         pair_counter <<- pair_counter + 1L
         # The pair-level fields (label, reported p, t-test result) go on the
         # pair's first emitted row, which is the second group's row if the
         # first group has no mean.
-        first_side <- if (has_data("a")) "a" else "b"
+        first_side <- if (has_mean(p, "a")) "a" else "b"
         var_val <- if (!is.null(variable) && nzchar(trimws(variable))) {
           trimws(variable)
         } else {
@@ -2708,16 +2802,14 @@ server <- function(input, output, session) {
           max_given <- !is.null(r$max) && nzchar(trimws(r$max))
           # fmt: skip
           res <- evaluate_row(
-            r$x, r$sd, r$n, r$items, r$type, r$min, r$max, r$sd_meaning
+            r$x, r$sd, r$n, r$items, r$type, r$min, r$max
           )
           test_label <- if (length(res$tests_run) == 0) {
             ""
           } else {
             paste(res$tests_run, collapse = "+")
           }
-          inconsistency <- if (!is.null(res$err)) {
-            res$err
-          } else if (!is.na(res$ok) && !res$ok) {
+          inconsistency <- if (is.null(res$err) && isFALSE(res$ok)) {
             paste(res$reasons, collapse = "; ")
           } else {
             ""
@@ -2742,7 +2834,6 @@ server <- function(input, output, session) {
             type = if (is.null(r$type)) "Any mean" else r$type,
             mean = trimws(r$x),
             sd = if (sd_given) trimws(r$sd) else "",
-            sd_meaning = r$sd_meaning %||% "sd_sample",
             n = if (!is.null(r$n)) trimws(r$n) else "",
             items = if (!is.null(r$items) && !is.na(r$items)) {
               r$items
@@ -2754,6 +2845,7 @@ server <- function(input, output, session) {
             test = test_label,
             consistent = res$ok,
             inconsistency = inconsistency,
+            error = res$err %||% "",
             p_operator = if (
               is_first && !is.null(p_str) && nzchar(trimws(p_str))
             ) {
@@ -2775,8 +2867,10 @@ server <- function(input, output, session) {
             } else {
               NA
             },
-            p_note = if (is_first && tt$status %in% c("error", "skipped")) {
+            p_note = if (is_first && identical(tt$status, "error")) {
               tt$msg
+            } else if (is_first && identical(tt$status, "incomplete")) {
+              T_TEST_INCOMPLETE_MSG
             } else if (is_first && tt_ok) {
               # recalc_p_min and recalc_p_max span all ranges; name them when
               # there is a gap, since a reported p inside it is not reproduced.
@@ -2813,7 +2907,6 @@ server <- function(input, output, session) {
           type = character(),
           mean = character(),
           sd = character(),
-          sd_meaning = character(),
           n = character(),
           items = numeric(),
           min = character(),
@@ -2821,6 +2914,7 @@ server <- function(input, output, session) {
           test = character(),
           consistent = logical(),
           inconsistency = character(),
+          error = character(),
           p_operator = character(),
           reported_p = character(),
           recalc_p_min = numeric(),
